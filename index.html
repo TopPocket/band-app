@@ -249,6 +249,8 @@ header[data-page="nav"] .hdr-t-nav { display: flex; }
 }
 .badge-rehearsal { background: rgba(25,114,120,0.15); color: var(--c-teal-pale); border: 1px solid rgba(25,114,120,0.3); }
 .badge-studio    { background: rgba(196,69,54,0.12);  color: #e09080;           border: 1px solid rgba(196,69,54,0.3); }
+.badge-gig       { background: rgba(200,150,40,0.14); color: #b8862a;           border: 1px solid rgba(200,150,40,0.35); }
+.session-venue   { font-size: 13px; color: var(--c-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ══ SESSION DETAIL ══ */
 .track-list { display: flex; flex-direction: column; gap: 5px; }
@@ -271,6 +273,8 @@ header[data-page="nav"] .hdr-t-nav { display: flex; }
 .rec-extra { font-size: 12px; color: var(--c-teal-pale); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .rec-kind { font-family: var(--f-mono); font-size: 9px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--c-teal-pale); opacity: 0.8; flex-shrink: 0; }
 .rec-kind.studio { color: #4BBDD4; }
+.rec-kind.gig, .rec-kind.set { color: #b8862a; }
+.rec-row.full-set { border-left: 3px solid #c89628; }
 /* the note: no placeholder, just a faint line to write on */
 .rec-note { width: 100%; min-width: 0; background: none; border: none; border-bottom: 1px dashed rgba(131,168,166,0.22); outline: none;
   color: var(--c-teal-pale); font-family: var(--f-mono); font-size: 11px; padding: 1px 0 2px; border-radius: 0; cursor: text; }
@@ -1555,7 +1559,7 @@ body.tab-view #tab-help-btn { display:none; }
         <div class="nav-card-icon">𓅪</div>
         <div class="nav-card-text">
           <div class="nav-card-title">Sessions</div>
-          <div class="nav-card-sub">Browse rehearsal and studio recordings by date</div>
+          <div class="nav-card-sub">Browse rehearsal, studio and gig recordings by date</div>
         </div>
         <div class="nav-card-arrow">›</div>
       </div>
@@ -2479,13 +2483,61 @@ const Drive = {
   },
 
   // Upload a binary file (returns new fileId)
-  async uploadFile(blob, mimeType, fileName, parentId) {
+  async uploadFile(blob, mimeType, fileName, parentId, onProgress) {
+    // Big files (a gig's full set) go up in pieces, so a dropped connection only re-sends a piece
+    if (blob.size > 30 * 1024 * 1024) {
+      const id = await this._uploadResumable(blob, mimeType, fileName, parentId, onProgress);
+      if (id) return id;
+    }
     const form = new FormData();
     form.append('metadata', new Blob([JSON.stringify({ name: fileName, parents: [parentId] })], { type: 'application/json' }));
     form.append('file', blob);
     const data = await (await this._fetch(`${DRIVE_UP}?uploadType=multipart&fields=id`, { method: 'POST', body: form })).json();
     if (!data.id) throw new Error('Upload failed');
     return data.id;
+  },
+
+  // Resumable upload in 8 MB pieces. Returns the new file id, or null if the session
+  // couldn't be started (then the caller falls back to a one-shot upload).
+  async _uploadResumable(blob, mimeType, fileName, parentId, onProgress) {
+    let url;
+    try {
+      const init = await this._fetch(`${DRIVE_UP}?uploadType=resumable&fields=id`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': mimeType, 'X-Upload-Content-Length': String(blob.size) },
+        body: JSON.stringify({ name: fileName, parents: [parentId] }),
+      });
+      url = init.headers.get('Location');
+    } catch(e) { console.warn('Resumable upload could not start', e); return null; }
+    if (!url) return null;
+    const PIECE = 8 * 1024 * 1024, total = blob.size; // a multiple of 256 KB, as Drive requires
+    let at = 0, fails = 0;
+    while (at < total) {
+      const end = Math.min(total, at + PIECE);
+      let res;
+      try {
+        res = await fetch(url, { method: 'PUT', headers: { 'Content-Range': `bytes ${at}-${end - 1}/${total}` }, body: blob.slice(at, end) });
+      } catch(e) { res = null; }
+      if (res && (res.status === 200 || res.status === 201)) { onProgress?.(1); return (await res.json()).id; }
+      if (res && res.status === 308) {
+        // Drive says how much it has; if the header is hidden from us, the whole piece landed
+        const range = res.headers.get('Range');
+        at = range ? +range.split('-')[1] + 1 : end;
+        fails = 0; onProgress?.(at / total);
+        continue;
+      }
+      if (res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) throw new Error(`Upload failed (${res.status})`);
+      if (++fails > 5) throw new Error('Upload failed: connection keeps dropping');
+      await new Promise(r => setTimeout(r, 1000 * 2 ** fails));
+      // Ask Drive how far it got before re-sending
+      try {
+        const q = await fetch(url, { method: 'PUT', headers: { 'Content-Range': `bytes */${total}` } });
+        if (q.status === 200 || q.status === 201) return (await q.json()).id;
+        const range = q.status === 308 && q.headers.get('Range');
+        if (range) at = +range.split('-')[1] + 1; // otherwise re-send the same piece
+      } catch(e) {}
+    }
+    throw new Error('Upload ended without a file id');
   },
 
   // Find a folder by name inside a parent
@@ -3106,15 +3158,18 @@ async function goSessions() {
   else await loadSessions();
 }
 
-// Every session folder: dated rehearsal folders and all studio folders, newest first
+// Every session folder: dated rehearsal folders, all studio folders and gig folders
+// ("2026-12-01 The Fleece": date, then an optional venue), newest first
 async function fetchSessionFolders() {
-  const [reh, stu] = await Promise.all([
+  const [reh, stu, gig] = await Promise.all([
     S.folders.rehearsals ? Drive.list(S.folders.rehearsals, { foldersOnly: true }) : [],
     S.folders.studio     ? Drive.list(S.folders.studio,     { foldersOnly: true }) : [],
+    S.folders.gigs       ? Drive.list(S.folders.gigs,       { foldersOnly: true }) : [],
   ]);
   const all = [
     ...reh.filter(f => /^\d{4}-\d{2}-\d{2}/.test(f.name)).map(f => ({ id: f.id, name: f.name, date: f.name.slice(0, 10), type: 'rehearsal' })),
     ...stu.map(f => ({ id: f.id, name: f.name, date: f.name.slice(0, 10), type: 'studio' })),
+    ...gig.filter(f => /^\d{4}-\d{2}-\d{2}/.test(f.name)).map(f => ({ id: f.id, name: f.name, date: f.name.slice(0, 10), type: 'gig', venue: f.name.slice(10).trim() })),
   ];
   return all.sort((a, b) => b.date.localeCompare(a.date));
 }
@@ -3158,6 +3213,7 @@ function renderSessionList() {
       </div>
       <div class="session-divider"></div>
       <div class="session-info">
+        ${session.venue ? `<div class="session-venue">${esc(session.venue)}</div>` : ''}
         <div class="session-track-count" id="tc-${session.id}">Loading…</div>
         <div class="session-track-names" id="tn-${session.id}"></div>
       </div>
@@ -3209,13 +3265,14 @@ async function openSession(session) {
       return { fileId: f.id, fileName: f.name, title, version, extra, notes, sessionDate: session.date };
     });
 
-    // Filename order (= by title), then your pinned ones lifted to the top
-    tracks.sort((a, b) => a.fileName.localeCompare(b.fileName));
+    // Filename order (= by title), a gig's full set first, then your pinned ones lifted to the top
+    tracks.forEach(t => { t.isSet = _isFullSet(t.title); });
+    tracks.sort((a, b) => (b.isSet - a.isSet) || a.fileName.localeCompare(b.fileName));
     SessPlayer.allTracks = tracks;
     const shown = Pins.sorted(tracks, t => t.fileId);
 
     // Render
-    $('session-detail-title').textContent = fmtDate(session.date);
+    $('session-detail-title').textContent = fmtDate(session.date) + (session.venue ? ` · ${session.venue}` : '');
     plSetOpen('screen-session', false);
     SessPlayer.tracks = shown; SessPlayer.idx = 0;
     renderTrackList(shown);
@@ -3250,10 +3307,11 @@ function renderTrackList(tracks) {
   tracks.forEach((t, i) => {
     const song = S.songs?.find(s => s.name.toLowerCase() === t.title.toLowerCase());
     const row = document.createElement('div');
-    row.className = 'track-row rec-row' + (cur && cur.fileId === t.fileId ? ' playing' : '');
+    row.className = 'track-row rec-row' + (t.isSet ? ' full-set' : '') + (cur && cur.fileId === t.fileId ? ' playing' : '');
     row.id        = `trow-${i}`;
     row.innerHTML = _recRowHtml({
-      head: t.title, ver: t.version ? `V${t.version}` : '', extra: t.extra || t.notes,
+      head: t.isSet ? 'Full set' : t.title, ver: t.isSet ? '' : t.version ? `V${t.version}` : '', extra: t.extra || t.notes,
+      kind: t.isSet ? 'Gig' : '', kindCls: t.isSet ? 'set' : '',
       note: song?.versionTitles?.[t.fileId] || '', fileId: t.fileId, songName: t.title,
     });
     row.addEventListener('click', e => { if (!_recRowIgnore(e)) SessPlayer.load(tracks, i, true); });
@@ -4061,7 +4119,8 @@ function _hdrAdopt(screenId) {
 
 function openTitleMenu() {
   const m = $('hdr-menu');
-  m.innerHTML = (S.tp.isEgg
+  const isSet = S.songs.find(s => s.name === S.tp.songName)?.type === 'set';
+  m.innerHTML = (isSet ? '' : S.tp.isEgg
       ? `<button onclick="closeTitleMenu();openHatchConfirm()">𓅣 Hatch into a song</button>`
       : `<button onclick="closeTitleMenu();returnToNest()">𓅨 Move to Ideas</button>`)
     + `<button onclick="closeTitleMenu();tpEditTitle()">✎ Rename</button>`;
@@ -4133,7 +4192,7 @@ function _ideaSummary(entry) {
 function renderSongList() {
   const list = $('song-list');
   list.innerHTML = '';
-  const { songs, ideas } = _songLists();
+  const { songs, ideas, sets } = _songLists();
 
   songs.forEach(song => {
     const card = document.createElement('div');
@@ -4174,6 +4233,28 @@ function renderSongList() {
       <div style="color:var(--c-border)">›</div>`;
     card.addEventListener('click', () => openSong(idea.name));
     _attachSwipeConfirm(card, { label: 'Delete idea?', yes: 'Delete', onYes: () => deleteIdea(idea.name) });
+    list.appendChild(card);
+  });
+
+  // Gigs: full-set recordings (uploaded through Upload session → Gig → Full set)
+  if (sets.length) {
+    const gsep = document.createElement('div');
+    gsep.className = 'nest-section-sep';
+    gsep.innerHTML = `<span>🎤 Gigs</span>`;
+    list.appendChild(gsep);
+  }
+  sets.forEach(set => {
+    const card = document.createElement('div');
+    card.className = 'song-card';
+    card.style.gap = '10px';
+    const venue = set.venue || '';
+    card.innerHTML = `<div class="song-card-icon">🎤</div>
+      <div class="song-card-info" style="flex:1">
+        <div class="song-card-name">${esc(venue || 'Gig')}<span data-inbox-song="${esc(set.name)}"></span></div>
+        <div class="song-card-sub">Full set · ${esc(set.sessionDate ? fmtDate(set.sessionDate) : '')}</div>
+      </div>
+      <div style="color:var(--c-border)">›</div>`;
+    card.addEventListener('click', () => openSong(set.name));
     list.appendChild(card);
   });
   inboxUI();
@@ -4364,14 +4445,32 @@ function invalidateTrackIndex() { S._trackIndexAt = 0; refreshTrackIndex().catch
 /* ── OPEN SONG ───────────────────────────────────────── */
 // Songs and ideas as listed on the Tracks screen: A–Z, no duplicates
 function _songLists() {
-  const seen = new Set(), songs = [], ideas = [];
+  const seen = new Set(), songs = [], ideas = [], sets = [];
   S.songs.forEach(s => {
     if (!s.name || s.name === '__eggs__' || s.type === 'egg_pool' || seen.has(s.name)) return;
     seen.add(s.name);
-    (s.type === 'egg' ? ideas : songs).push(s);
+    (s.type === 'egg' ? ideas : s.type === 'set' ? sets : songs).push(s);
   });
   const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-  return { songs: songs.sort(byName), ideas: ideas.sort(byName) };
+  // sets: whole gigs, newest first. Kept out of the song/idea pickers.
+  return { songs: songs.sort(byName), ideas: ideas.sort(byName),
+           sets: sets.sort((a, b) => (b.sessionDate || '').localeCompare(a.sessionDate || '')) };
+}
+
+/* ── GIG FULL SETS ───────────────────────────────────────
+   A whole gig recording is a songs.json entry with type:'set' (its own page, like a song),
+   filed in the gig's folder as "<set name> - 1 - <date>.mp3". */
+function _isFullSet(title) {
+  const k = (title || '').toLowerCase();
+  return !!k && (S.songs || []).some(s => s.type === 'set' && s.name.toLowerCase() === k);
+}
+// "Gig · 2026-12-01 · The Fleece". No " - " (it would break parseRecordingName) or slashes.
+function _cleanVenue(venue) {
+  return (venue || '').replace(/[\/\\]/g, ' ').replace(/\s+-\s+/g, ' – ').replace(/\s+/g, ' ').trim();
+}
+function _setName(date, venue) {
+  const v = _cleanVenue(venue);
+  return `Gig · ${date}${v ? ' · ' + v : ''}`;
 }
 
 // All recordings of a song or idea: files named after it, plus an idea's original
@@ -4604,7 +4703,7 @@ function _tpVersionOrder() {
   return Pins.sorted(idxs, i => S.tp.versions[i].fileId);
 }
 
-const _KIND_LABELS = { rehearsal: 'Rehearsal', studio: 'Studio', live: 'Live' };
+const _KIND_LABELS = { rehearsal: 'Rehearsal', studio: 'Studio', gig: 'Gig', live: 'Live' };
 
 function renderVersionsList() {
   const body = $('tp-versions-body');
@@ -4861,12 +4960,54 @@ async function saveSongNotes() {
 ══════════════════════════════════════════════════════ */
 // Waveform peaks and the exact length of a recording, decoded from the file itself.
 // Kept on the device (one char per peak, ~1 KB a song) so each file is decoded once.
+const ANALYSE_CHUNKED_OVER = 40 * 1024 * 1024; // bytes (about 30 min of MP3)
+
+// Length and peaks of a big MP3, decoded 4 MB at a time (MP3 frames resync after a cut,
+// so each piece decodes on its own). Returns null if the pieces won't decode (not MP3).
+async function _analyseChunked(blob, n) {
+  const PIECE = 4 * 1024 * 1024, BLOCK = 2048;
+  const actx = new (window.AudioContext || window.webkitAudioContext)();
+  const maxes = []; let samples = 0, rate = actx.sampleRate;
+  try {
+    for (let at = 0; at < blob.size; at += PIECE) {
+      let abuf;
+      try { abuf = await actx.decodeAudioData(await blob.slice(at, at + PIECE).arrayBuffer()); }
+      catch(e) { if (at === 0) return null; continue; } // a bad piece mid-file: skip it
+      rate = abuf.sampleRate;
+      const d = abuf.getChannelData(0);
+      for (let s = 0; s < d.length; s += BLOCK) {
+        let m = 0; const e = Math.min(d.length, s + BLOCK);
+        for (let j = s; j < e; j++) { const v = d[j] < 0 ? -d[j] : d[j]; if (v > m) m = v; }
+        maxes.push(m);
+      }
+      samples += d.length;
+      await _plkYield();
+    }
+  } finally { actx.close(); }
+  if (!maxes.length) return null;
+  const peaks = new Array(n).fill(0); let top = 0;
+  maxes.forEach((m, i) => { const k = Math.min(n - 1, Math.floor(i * n / maxes.length)); if (m > peaks[k]) peaks[k] = m; });
+  peaks.forEach(p => { if (p > top) top = p; });
+  return { duration: samples / rate, peaks: peaks.map(p => top ? p / top : 0) };
+}
+
 async function analyseRecording(blob, fileId, n = 1000) {
   const key = 'pk2_' + fileId;
   try {
     const hit = JSON.parse(localStorage.getItem(key) || 'null');
     if (hit) return { duration: hit.d, peaks: [...hit.p].map(ch => (ch.charCodeAt(0) - 40) / 90) };
   } catch(e) {}
+
+  // Long recordings (a gig's full set): decoding an hour at once needs over 1 GB and
+  // kills phones, so read an MP3 in pieces instead
+  if (blob.size > ANALYSE_CHUNKED_OVER) {
+    const r = await _analyseChunked(blob, n).catch(e => { console.warn('Chunked analysis failed', e); return null; });
+    if (r) {
+      const packed = r.peaks.map(p => String.fromCharCode(40 + Math.round(p * 90))).join('');
+      try { localStorage.setItem(key, JSON.stringify({ d: r.duration, p: packed })); } catch(e) {}
+      return r;
+    }
+  }
 
   const actx = new (window.AudioContext || window.webkitAudioContext)();
   let abuf;
@@ -6040,7 +6181,7 @@ function renderAnLyricsList() {
   const el = $('an-lyrics-list');
   if (!el) return;
   el.innerHTML = '';
-  const songs = (S.songs || []).filter(s => s.type !== 'egg' && s.name && s.notes);
+  const songs = (S.songs || []).filter(s => s.type !== 'egg' && s.type !== 'set' && s.name && s.notes);
   if (!songs.length) {
     el.innerHTML = '<div style="padding:14px;font-family:var(--f-mono);font-size:11px;color:var(--c-border)">No lyrics saved yet.</div>';
     return;
@@ -10415,12 +10556,12 @@ function impFilesChosen(fileList) {
   _IMP.sessions = [];
   byFolder.forEach((fls, folderName) => {
     const date = folderName === '(no folder)' ? '' : _impParseDate(folderName);
-    const type = /studio/i.test(folderName) ? 'studio' : 'rehearsal';
+    const type = /studio/i.test(folderName) ? 'studio' : /\b(gig|live)\b/i.test(folderName) ? 'gig' : 'rehearsal';
     const tracks = fls.sort((a,b) => a.name.localeCompare(b.name)).map(f => {
       const p = _impParseFilename(f.name);
-      return { file:f, fileName:f.name, titleRaw:p.titleRaw, matched:p.matched, version:p.version, notes:p.notes, skip:false, isEgg:false };
+      return { file:f, fileName:f.name, titleRaw:p.titleRaw, matched:p.matched, version:p.version, notes:p.notes, skip:false, isEgg:false, isSet:false };
     });
-    _IMP.sessions.push({ folderName, date, type, tracks });
+    _IMP.sessions.push({ folderName, date, type, venue: '', tracks });
   });
   _impRenderReview();
   impShowStep('review');
@@ -10432,13 +10573,15 @@ function _impRenderReview() {
   _IMP.sessions.forEach((sess, si) => {
     const block = document.createElement('div');
     block.className = 'imp-session-block';
-    const rActive = sess.type==='rehearsal', sActive = sess.type==='studio';
+    const rActive = sess.type==='rehearsal', sActive = sess.type==='studio', gActive = sess.type==='gig';
     const tBtn = (label, type, active) => `<button onclick="_impSetType(${si},'${type}')" id="imp-t-${type}-${si}" style="font-family:var(--f-mono);font-size:10px;text-transform:uppercase;padding:4px 10px;border:none;cursor:pointer;background:${active?'var(--c-teal)':'transparent'};color:${active?'var(--c-text)':'var(--c-teal-pale)'};">${label}</button>`;
     block.innerHTML = `<div class="imp-session-hdr">
       <label style="font-family:var(--f-mono);font-size:10px;color:var(--c-teal-pale);text-transform:uppercase;letter-spacing:0.08em">Date</label>
       <input type="date" value="${sess.date}" oninput="_IMP.sessions[${si}].date=this.value"
              style="background:var(--c-bg);border:1px solid var(--c-border);border-radius:4px;color:var(--c-text);font-family:var(--f-mono);font-size:11px;padding:4px 8px">
-      <div style="display:flex;border:1px solid var(--c-border);border-radius:5px;overflow:hidden">${tBtn('Rehearsal','rehearsal',rActive)}${tBtn('Studio','studio',sActive)}</div>
+      <div style="display:flex;border:1px solid var(--c-border);border-radius:5px;overflow:hidden">${tBtn('Rehearsal','rehearsal',rActive)}${tBtn('Studio','studio',sActive)}${tBtn('Gig','gig',gActive)}</div>
+      <input id="imp-venue-${si}" type="text" placeholder="Venue (optional)" value="${esc(sess.venue||'')}" oninput="_IMP.sessions[${si}].venue=this.value"
+             style="display:${gActive?'block':'none'};flex:1;min-width:110px;background:var(--c-bg);border:1px solid var(--c-border);border-radius:4px;color:var(--c-text);font-family:var(--f-sans);font-size:12px;padding:4px 8px">
       <span style="font-family:var(--f-mono);font-size:10px;color:var(--c-border);margin-left:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:140px" title="${esc(sess.folderName)}">${esc(sess.folderName)}</span>
     </div>`;
     const cards = document.createElement('div');
@@ -10455,16 +10598,17 @@ function _impMakeCard(si, ti, t) {
   card.className = 'imp-track-card' + (t.skip ? ' skipped' : '');
   card.id = `imp-row-${si}-${ti}`;
   const { songs, ideas } = _songLists();
-  const opt = s => `<option value="${esc(s.name)}" ${t.matched===s.name && !t.isEgg?'selected':''}>${esc(s.name)}</option>`;
+  const opt = s => `<option value="${esc(s.name)}" ${t.matched===s.name && !t.isEgg && !t.isSet?'selected':''}>${esc(s.name)}</option>`;
   const songOpts = songs.map(opt).join('') + (ideas.length ? `<optgroup label="Ideas">${ideas.map(opt).join('')}</optgroup>` : '');
-  const selClass = (!t.matched && !t.isEgg) ? 'imp-song-sel unknown' : 'imp-song-sel';
-  const unkOpt = (!t.matched && !t.isEgg) ? `<option value="" selected>— ${esc(t.titleRaw)} —</option>` : '';
+  const selClass = (!t.matched && !t.isEgg && !t.isSet) ? 'imp-song-sel unknown' : 'imp-song-sel';
+  const unkOpt = (!t.matched && !t.isEgg && !t.isSet) ? `<option value="" selected>— ${esc(t.titleRaw)} —</option>` : '';
+  const setOpt = _IMP.sessions[si].type === 'gig' ? _impSetOpt(t.isSet) : '';
   card.innerHTML = `
     <div class="imp-track-top">
       <button id="imp-pbtn-${si}-${ti}" onclick="impPreviewTrack(${si},${ti})"
               style="width:26px;height:26px;border-radius:50%;border:1px solid var(--c-border);background:transparent;color:var(--c-teal-pale);cursor:pointer;flex-shrink:0;font-size:10px;display:flex;align-items:center;justify-content:center">▶</button>
       <select class="${selClass}" id="imp-sel-${si}-${ti}" onchange="impOnSongChange(${si},${ti},this)">
-        ${unkOpt}${songOpts}
+        ${unkOpt}${setOpt}${songOpts}
         <option value="__egg__" ${t.isEgg?'selected':''}>＋ New idea…</option>
         <option value="__new__">＋ New song…</option>
       </select>
@@ -10484,13 +10628,32 @@ function _impMakeCard(si, ti, t) {
   return card;
 }
 
+function _impSetOpt(sel) { return `<option value="__set__" ${sel?'selected':''}>🎤 Full set (whole gig)</option>`; }
+
 function _impSetType(si, type) {
-  _IMP.sessions[si].type = type;
-  ['rehearsal','studio'].forEach(t => {
+  const sess = _IMP.sessions[si];
+  sess.type = type;
+  ['rehearsal','studio','gig'].forEach(t => {
     const btn = $(`imp-t-${t}-${si}`); if (!btn) return;
     btn.style.background = (t===type) ? 'var(--c-teal)' : 'transparent';
     btn.style.color = (t===type) ? 'var(--c-text)' : 'var(--c-teal-pale)';
   });
+  const venue = $(`imp-venue-${si}`); if (venue) venue.style.display = type === 'gig' ? 'block' : 'none';
+  // Only a gig can have a full set: add or remove that choice on each track
+  sess.tracks.forEach((t, ti) => {
+    const sel = $(`imp-sel-${si}-${ti}`); if (!sel) return;
+    const o = sel.querySelector('option[value="__set__"]');
+    if (type === 'gig' && !o) sel.insertAdjacentHTML('afterbegin', _impSetOpt(false));
+    if (type !== 'gig' && o) {
+      if (t.isSet) {
+        t.isSet = false; t.matched = null;
+        if (!sel.querySelector('option[value=""]')) sel.insertAdjacentHTML('afterbegin', `<option value="">— ${esc(t.titleRaw)} —</option>`);
+        sel.value = ''; sel.className = 'imp-song-sel unknown';
+      }
+      o.remove();
+    }
+  });
+  _impUpdateToolbar();
 }
 
 function impToggleSkip(si, ti) {
@@ -10504,7 +10667,9 @@ function impToggleSkip(si, ti) {
 function impOnSongChange(si, ti, sel) {
   const t = _IMP.sessions[si].tracks[ti];
   const newInp = $(`imp-new-${si}-${ti}`);
-  if (sel.value === '__new__') { newInp.style.display = 'block'; newInp.placeholder = 'Song title…'; newInp.focus(); sel.className = 'imp-song-sel'; t.matched = ''; t.isEgg = false; }
+  t.isSet = sel.value === '__set__';
+  if (t.isSet) { newInp.style.display = 'none'; sel.className = 'imp-song-sel'; t.matched = null; t.isEgg = false; }
+  else if (sel.value === '__new__') { newInp.style.display = 'block'; newInp.placeholder = 'Song title…'; newInp.focus(); sel.className = 'imp-song-sel'; t.matched = ''; t.isEgg = false; }
   else if (sel.value === '__egg__') { newInp.style.display = 'block'; newInp.placeholder = 'Idea name…'; newInp.value = t.titleRaw; newInp.focus(); sel.className = 'imp-song-sel'; t.isEgg = true; t.matched = t.titleRaw; }
   else if (!sel.value) { newInp.style.display = 'none'; sel.className = 'imp-song-sel unknown'; t.matched = null; t.isEgg = false; }
   else { newInp.style.display = 'none'; sel.className = 'imp-song-sel'; t.matched = sel.value; t.isEgg = false; }
@@ -10518,7 +10683,7 @@ function impOnNewSong(si, ti, val) {
 
 function _impUpdateToolbar() {
   let total = 0, unknown = 0;
-  _IMP.sessions.forEach(s => s.tracks.forEach(t => { if(!t.skip){total++;if(!t.matched&&!t.isEgg)unknown++;} }));
+  _IMP.sessions.forEach(s => s.tracks.forEach(t => { if(!t.skip){total++;if(!t.matched&&!t.isEgg&&!t.isSet)unknown++;} }));
   const msg = unknown > 0
     ? ` · <span style="color:var(--c-warn)">${unknown} unmatched</span>`
     : ` · <span style="color:var(--c-teal-pale)">all matched ✓</span>`;
@@ -10562,8 +10727,10 @@ _IMP.preview.audio.addEventListener('ended', impStopPreview);
 
 function impGoUpload() {
   let unknown=0;
-  _IMP.sessions.forEach(s=>s.tracks.forEach(t=>{if(!t.skip&&!t.matched&&!t.isEgg)unknown++;}));
+  _IMP.sessions.forEach(s=>s.tracks.forEach(t=>{if(!t.skip&&!t.matched&&!t.isEgg&&!t.isSet)unknown++;}));
   if(unknown>0){showToast(`${unknown} track${unknown>1?'s':''} unmatched — pick a song or make it a new idea`);return;}
+  if(_IMP.sessions.some(s=>s.tracks.filter(t=>!t.skip&&t.isSet).length>1)){showToast('A gig can only have one full set');return;}
+  if(_IMP.sessions.some(s=>s.tracks.some(t=>!t.skip&&t.isSet&&!/\.mp3$/i.test(t.fileName)))){showToast('A full set needs to be an MP3 (an hour of WAV is about 600 MB)');return;}
   const missing=_IMP.sessions.filter(s=>!s.date&&s.tracks.some(t=>!t.skip));
   if(missing.length>0){showToast(`${missing.length} session${missing.length>1?'s':''} need a date`);return;}
   let count=0; _IMP.sessions.forEach(s=>s.tracks.forEach(t=>{if(!t.skip)count++;}));
@@ -10592,6 +10759,7 @@ async function impStartUpload() {
     addLog('Locating Drive folders…');
     await discoverFolders();
     const rehearsalsId=S.folders.rehearsals, studioId=S.folders.studio, metaId=S.folders._meta;
+    let gigsId=S.folders.gigs;
     if(!rehearsalsId||!metaId) throw new Error('Drive folder structure not found — run app setup first');
     addLog('Loading songs list…');
     await loadSongs();
@@ -10600,20 +10768,31 @@ async function impStartUpload() {
     const sessionsToUpload=new Map();
     _IMP.sessions.forEach(sess=>{const tks=sess.tracks.filter(t=>!t.skip);if(tks.length)sessionsToUpload.set(sess,tks);});
     for(const [sess,tracks] of sessionsToUpload){
-      const parentId=sess.type==='studio'&&studioId?studioId:rehearsalsId;
-      let folder=await Drive.findFolder(parentId,sess.date);
-      if(!folder){ addLog(`Creating folder ${sess.date}…`); const id=await Drive.createFolder(sess.date,parentId); folder={id}; }
-      addLog(`→ ${sess.type}/${sess.date} (${tracks.length} tracks)`);
+      if(sess.type==='gig'&&!gigsId){
+        addLog('Creating Gigs folder…');
+        gigsId=await Drive.ensureFolder(CONFIG.ROOT_FOLDER,'Gigs');
+        S.folders.gigs=S.folders.Gigs=gigsId;
+        sessionStorage.setItem('bandapp_folders', JSON.stringify(S.folders));
+      }
+      const parentId=sess.type==='gig'?gigsId:sess.type==='studio'&&studioId?studioId:rehearsalsId;
+      const venue=sess.type==='gig'?_cleanVenue(sess.venue):'';
+      const folderName=venue?`${sess.date} ${venue}`:sess.date;
+      let folder=await Drive.findFolder(parentId,folderName);
+      if(!folder){ addLog(`Creating folder ${folderName}…`); const id=await Drive.createFolder(folderName,parentId); folder={id}; }
+      addLog(`→ ${sess.type}/${folderName} (${tracks.length} tracks)`);
       for(const t of tracks){
-        const songName=t.matched||t.titleRaw;
+        const songName=t.isSet?_setName(sess.date,venue):(t.matched||t.titleRaw);
+        if(t.isSet) t.version=1;
         const newFileName=`${songName} - ${t.version} - ${sess.date}.mp3`;
         lbl.textContent=`${done+1}/${total}: ${newFileName}`;
         try{
-          const uploadedId = await Drive.uploadFile(t.file,t.file.type||'audio/mpeg',newFileName,folder.id);
+          const uploadedId = await Drive.uploadFile(t.file,t.file.type||'audio/mpeg',newFileName,folder.id,
+            f=>{lbl.textContent=`${done+1}/${total}: ${newFileName} · ${Math.round(f*100)}%`;});
           addLog(`  ✓ ${newFileName}`);
           if(!existingNames.has(songName.toLowerCase())){
             existingNames.add(songName.toLowerCase());
-            newSongs.push(t.isEgg ? {id:newTrackId(),name:songName,type:'egg',sessionDate:sess.date,notes:''}
+            newSongs.push(t.isSet ? {id:newTrackId(),name:songName,type:'set',sessionDate:sess.date,venue,notes:''}
+                        : t.isEgg ? {id:newTrackId(),name:songName,type:'egg',sessionDate:sess.date,notes:''}
                                   : {id:newTrackId(),name:songName,type:'track',sessionDate:sess.date});
           }
           // Cache duration from local file — no re-download needed

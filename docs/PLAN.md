@@ -34,6 +34,31 @@ before building anything. Newest entries at the top of each section. Feature spe
   without asking**, so Patrick can test on his phone. (Commit messages as usual.)
 
 ## Requests in progress
+- 2026-12-06 (Patrick): **Gig as a third session type, and a full set upload.** His words:
+  > "can you add a 3rd type of track - gig (in addition to rehersal and studio). also can you allow
+  > me to upload a full set as a thing, i guess kinda like it's own track."
+  - Found in the code: session type comes from the Drive parent folder (`Rehearsals` / `Studio`,
+    `fetchSessionFolders`); Upload session has a Rehearsal | Studio toggle (`_impSetType`) and
+    picks the parent folder from it. `_KIND_LABELS` already has an unused `live`. Comments are
+    keyed by `fileId`, so a long full-set file gets timed comments for free.
+  - Plan: a `Gigs` folder on Drive (created on first gig upload), dated subfolders like the
+    others, `type:'gig'`, badge + "Gig" label on recording rows.
+  - Answers (2026-12-06): full set = **at the top of the gig page and its own entry in Songs**
+    (own page, like a song); gig has an **optional venue** (folder "2026-12-01 The Fleece");
+    upload through **Upload session** (pick Gig, mark a file "Full set").
+  - **Built 2026-12-06 (not pushed yet):** Gig toggle + venue box in Upload session (a folder
+    named "gig"/"live" picks Gig itself); "🎤 Full set (whole gig)" in each file's picker on a gig.
+    The set becomes a songs.json entry `type:'set'` named "Gig · 2026-12-01 · The Fleece" (with
+    `venue`), listed under a **🎤 Gigs** section at the bottom of Songs, and pinned first on the
+    gig's session page as "Full set". No Hatch/Move to Ideas on a set. My calls: one full set per
+    gig; **full sets must be MP3** (an hour of WAV is ~600 MB); sets stay out of the song/idea
+    pickers and the lyrics library. Big files now upload in 8 MB pieces (resumable, falls back to
+    the old upload), and waveforms of files over 40 MB are read in 4 MB pieces (an hour at once
+    would crash a phone). Tested headless: a 72-min mp3 → length within 1 s, ~60 s on the laptop
+    (once per device, then cached). Not tested: a real upload to Drive and phone playback.
+    Playback still downloads the whole file first (~100 MB for an hour), so first play of a set
+    will be slow on 4G.
+
 - 2026-11-24 (Patrick): **Upload a snippet from your phone or laptop.** His words:
   > "I want to be able to upload recordings from my phone or laptop to the app. this is more of a
   > single snippet recorded at home kind of thing than a full session, so it wouldn't go into the
@@ -66,6 +91,9 @@ before building anything. Newest entries at the top of each section. Feature spe
   - Fixed 2026-11-24 (pushed): a snippet ▶ made a new player every tap (unstoppable, and taps
     stacked up). Now all ▶s share one player: tap again = stop. Save text is white and bold. Bug fix,
     so no update pop-up.
+
+- 2026-11-24 (Patrick): "can you also make it so normal comments on songs also appear in the
+  notifications not just structure notes."
 
 ## Wishlist (not scheduled yet)
 - 2026-11-21: **Whole-song view:** a button that fits the full structure on one screen, a bit like
